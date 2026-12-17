@@ -94,6 +94,8 @@
   .res .name { flex:1; }
   .res small { color:var(--muted); }
   .res button { padding:5px 12px; }
+  .res b { min-width:2ch; text-align:center; }
+  .res .ok { background:#0b6e8a; color:#fff; border-color:#0b6e8a; }
   .res .on { color:#1a7f37; font-size:13px; }
   .added-h { color:#0b6e8a !important; }
   .removed { margin-top:18px; }
@@ -508,8 +510,58 @@ function render(data, store, lager) {
   $("tabLager").onclick = () => showTab("lager");
   if (!lager) $("tabLager").hidden = true;
 
+  // Count the storage quickly: search any item and set how many you have
+  const lagerSearch = el("div", "search");
+  const lq = el("input"); lq.type = "search"; lq.placeholder = "🔍 Legg til på lager …"; lq.autocomplete = "off";
+  const lpanel = el("div", "panel"); lpanel.hidden = true;
+  lagerSearch.append(lq, lpanel);
+  const lagerBody = el("div");
+  lagerMain.append(lagerSearch, lagerBody);
+  const lagerKey = (name) => {
+    const c = catalog.get(norm(name));
+    if (c && c.sk) return c.sk;
+    for (const [sk, v] of Object.entries(stock)) if (norm(v.n) === norm(name)) return sk;
+    return "n_" + clean(norm(name)).replace(/ /g, "_");
+  };
+  const drawLagerPanel = () => {
+    lpanel.textContent = "";
+    const query = norm(lq.value);
+    if (!query) { lpanel.hidden = true; return; }
+    const found = new Map();
+    for (const [k, v] of catalog) if (k.includes(query)) found.set(k, { name: v.name, cat: v.cat });
+    for (const v of Object.values(stock)) if (v.n && norm(v.n).includes(query)) found.set(norm(v.n), { name: v.n, cat: v.c });
+    const list = [...found.values()].sort((a, b) => (norm(a.name).startsWith(query) ? 0 : 1) - (norm(b.name).startsWith(query) ? 0 : 1)
+                                                  || a.name.localeCompare(b.name, "nb")).slice(0, 12);
+    if (!list.some((v) => norm(v.name) === query)) list.push({ name: lq.value.trim(), cat: "Annet", fresh: true });
+    for (const v of list) {
+      const sk = lagerKey(v.name);
+      const cur = stock[sk] && !stock[sk].e ? stock[sk].q || 0 : 0;
+      let n = Math.max(1, cur);
+      const r = el("div", "res");
+      const nm = el("div", "name", v.fresh ? `«${v.name}»` : v.name);
+      nm.append(" "); nm.appendChild(el("small", null, cur ? `har ${cur}` : (v.cat || "")));
+      const minus = el("button", null, "−"), val = el("b", null, String(n)), plus = el("button", null, "+");
+      const ok = el("button", "ok", "Lagre");
+      for (const b of [minus, plus, ok]) b.onmousedown = (ev) => ev.preventDefault();   // keep the keyboard open
+      minus.onclick = () => { n = Math.max(0, n - 1); val.textContent = n; };
+      plus.onclick = () => { n += 1; val.textContent = n; };
+      ok.onclick = () => {
+        const base = stock[sk] || {};
+        lager.put(sk, { n: base.n || v.name, c: base.c || (v.cat && v.cat !== "Annet" ? v.cat : "Annet"),
+                        q: n, e: n === 0, t: Date.now(), b: me || "?" });
+        lq.value = ""; lpanel.hidden = true; lq.focus();
+      };
+      r.append(nm, minus, val, plus, ok);
+      lpanel.appendChild(r);
+    }
+    lpanel.hidden = false;
+  };
+  lq.addEventListener("input", drawLagerPanel);
+  lq.addEventListener("blur", () => setTimeout(() => { lpanel.hidden = true; }, 200));
+  lq.addEventListener("focus", drawLagerPanel);
+
   const drawLager = () => {
-    lagerMain.textContent = "";
+    lagerBody.textContent = "";
     const entries = Object.entries(stock);
     const have = entries.filter(([, v]) => !v.e && (v.q || 0) > 0);
     const empty = entries.filter(([, v]) => v.e);
@@ -518,13 +570,13 @@ function render(data, store, lager) {
     sum.innerHTML = "";
     sum.append("📦 ", el("b", null, `${have.length} ${have.length === 1 ? "vare" : "varer"}`), ` på lager (${units} stk)`);
     if (empty.length) { sum.append(" · ", el("b", null, `${empty.length} tomme`), " – kommer på neste liste"); }
-    lagerMain.appendChild(sum);
-    lagerMain.appendChild(el("p", "hint", "Sveip en vare til venstre på handlelista (eller trykk 📦) for å legge den her. " +
+    lagerBody.appendChild(sum);
+    lagerBody.appendChild(el("p", "hint", "Søk over for å telle opp en vare, eller sveip den til venstre på handlelista. " +
       "«Tom» setter den på neste liste."));
     const put = (sk, v, patch) => lager.put(sk, { ...v, ...patch, t: Date.now(), b: me || "?" });
     const group = (title, list, isEmpty) => {
       if (!list.length) return;
-      lagerMain.appendChild(el("h2", isEmpty ? "maybe" : null, title));
+      lagerBody.appendChild(el("h2", isEmpty ? "maybe" : null, title));
       const ul = el("ul");
       for (const [sk, v] of list.sort((a, b) => (a[1].n || "").localeCompare(b[1].n || "", "nb"))) {
         const li = el("li"); const r = el("div", "lrow");
@@ -542,13 +594,13 @@ function render(data, store, lager) {
         }
         li.appendChild(r); ul.appendChild(li);
       }
-      lagerMain.appendChild(ul);
+      lagerBody.appendChild(ul);
     };
     group("Tomt – kommer på neste liste", empty, true);
     const byCat = {};
     for (const e of have) (byCat[e[1].c || "Annet"] ||= []).push(e);
     for (const c of Object.keys(byCat).sort((a, b) => a.localeCompare(b, "nb"))) group(c, byCat[c], false);
-    if (!have.length && !empty.length) lagerMain.appendChild(el("p", "empty", "Lageret er tomt ennå."));
+    if (!have.length && !empty.length) lagerBody.appendChild(el("p", "empty", "Lageret er tomt ennå."));
   };
 
   if (lager) lager.subscribe((items) => {
