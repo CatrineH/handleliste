@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Handleliste</title>
+<style>
+  :root { --ink:#1a1a5e; --muted:#6b6b80; --line:#e6e6f2; --done:#1a7f37; --bg:#f4f4fa; --warn:#a06000; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, system-ui, Segoe UI, Roboto, Arial, sans-serif;
+         background:var(--bg); color:#222; -webkit-tap-highlight-color: transparent; }
+  header { position:sticky; top:0; z-index:2; background:var(--ink); color:#fff;
+           padding:14px 16px 12px; padding-top:max(14px, env(safe-area-inset-top)); }
+  header h1 { margin:0; font-size:20px; }
+  .meta { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:6px; font-size:14px; opacity:.92; }
+  .sync { font-size:12px; opacity:.9; white-space:nowrap; }
+  .bar { height:6px; background:rgba(255,255,255,.25); border-radius:3px; margin-top:10px; overflow:hidden; }
+  .bar > i { display:block; height:100%; width:0; background:#7ee2a0; transition:width .2s; }
+  main { max-width:640px; margin:0 auto; padding:8px 10px 40px; }
+  .who { display:flex; gap:8px; align-items:center; background:#fff; border-radius:12px; padding:10px 12px; margin:10px 0 0; font-size:14px; }
+  .who input { flex:1; min-width:0; font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
+  .who button { flex:0 0 auto; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:20px 6px 6px; }
+  h2.maybe { color:var(--warn); }
+  ul { list-style:none; margin:0; padding:0; background:#fff; border-radius:12px; overflow:hidden; }
+  li { border-bottom:1px solid var(--line); }
+  li:last-child { border-bottom:0; }
+  label { display:flex; gap:14px; align-items:flex-start; padding:14px; cursor:pointer; min-height:56px; }
+  input[type=checkbox] { appearance:none; -webkit-appearance:none; flex:0 0 26px; width:26px; height:26px; margin:1px 0 0;
+         border:2px solid var(--ink); border-radius:7px; display:grid; place-content:center; background:#fff; }
+  input[type=checkbox]:checked { background:var(--done); border-color:var(--done); }
+  input[type=checkbox]:checked::after { content:""; width:7px; height:13px; border:solid #fff; border-width:0 3px 3px 0;
+         transform:rotate(45deg) translate(-1px,-1px); }
+  .txt { flex:1; min-width:0; }
+  .name { font-size:17px; font-weight:600; }
+  .qty { font-weight:400; color:var(--ink); }
+  .sub { font-size:13px; color:var(--muted); margin-top:3px; line-height:1.35; }
+  .now { color:var(--done); }
+  .by { font-size:12px; color:var(--done); margin-top:3px; }
+  li.done .name { text-decoration:line-through; color:#9a9aae; }
+  li.done .sub { opacity:.6; }
+  li.flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background:#e8f7ee; } to { background:#fff; } }
+  details.rest { margin-top:22px; }
+  details.rest > summary { list-style:none; cursor:pointer; background:#fff; border-radius:12px; padding:14px; font-weight:600; color:var(--ink); }
+  details.rest > summary::-webkit-details-marker { display:none; }
+  details.rest > summary::after { content:" ▾"; color:var(--muted); }
+  details.rest[open] > summary::after { content:" ▴"; }
+  .rest .name { font-size:16px; font-weight:500; }
+  .rest label { min-height:48px; padding:11px 14px; }
+  .tools { display:flex; gap:8px; margin:18px 6px 0; }
+  button { font:inherit; font-size:15px; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink); }
+  .tools button { flex:1; padding:12px; }
+  .empty { padding:40px 16px; text-align:center; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Handleliste</h1>
+  <div class="meta"><span id="date"></span><span id="count"></span></div>
+  <div class="meta"><span class="sync" id="sync"></span></div>
+  <div class="bar"><i id="progress"></i></div>
+</header>
+<main id="list"><p class="empty">Laster listen …</p></main>
+
+<script type="module">
+// ---------------------------------------------------------------------------
+// LIVE SYNC: paste the web app config from Firebase here (Project settings ->
+// Your apps -> SDK setup and configuration -> Config). It is not a secret:
+// access is controlled by the Firestore security rules (see README).
+// Leave as null to keep ticks on each phone only.
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCeRwQIlo4Apo8Zrdx2jrGGUPODqNHYFy8",
+  authDomain: "handleliste-grocery-agent.firebaseapp.com",
+  projectId: "handleliste-grocery-agent",
+  storageBucket: "handleliste-grocery-agent.firebasestorage.app",
+  messagingSenderId: "736922474918",
+  appId: "1:736922474918:web:a4b8d0052ef9e17a96d767"
+};
+// ---------------------------------------------------------------------------
+
+// The list travels in the link after "#", compressed (raw deflate) + base64url.
+// That part of a link is never sent to a server.
+const $ = (id) => document.getElementById(id);
+
+function b64urlToBytes(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+async function decode(hash) {
+  const stream = new Blob([b64urlToBytes(hash)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return JSON.parse(await new Response(stream).text());
+}
+async function listIdFor(hash) {
+  // Same email link -> same id on every phone. 128 bits: not guessable.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hash));
+  return [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
+
+// --- Stores: same interface, local or shared --------------------------------
+// ticks = { itemKey: { by: "Catrine", at: 1733241600000 } }  (present = ticked)
+function localStore(listId) {
+  const key = "handleliste:" + listId;
+  let ticks = {};
+  try { ticks = JSON.parse(safeGet(key) || "{}"); } catch (e) { ticks = {}; }
+  let cb = () => {};
+  return {
+    shared: false,
+    subscribe(fn) { cb = fn; fn(ticks, { state: "local" }); },
+    set(item, on, by) {
+      if (on) ticks[item] = { by, at: Date.now() }; else delete ticks[item];
+      safeSet(key, JSON.stringify(ticks)); cb(ticks, { state: "local" });
+    },
+    clear() { ticks = {}; safeSet(key, "{}"); cb(ticks, { state: "local" }); },
+  };
+}
+
+async function firebaseStore(listId, title) {
+  const V = "13.5.1";
+  const { initializeApp } = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`);
+  const fs = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`);
+  const app = initializeApp(FIREBASE_CONFIG);
+  let db;
+  try {   // offline cache: ticks made without coverage are sent when the phone is back online
+    db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
+  } catch (e) { db = fs.getFirestore(app); }
+  const ref = fs.doc(db, "lists", listId);
+  fs.setDoc(ref, { title, ticks: {}, created: fs.serverTimestamp() }, { mergeFields: ["title", "created"] }).catch(() => {});
+  return {
+    shared: true,
+    subscribe(fn) {
+      fs.onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        const m = snap.metadata;
+        const state = !navigator.onLine || m.fromCache ? "offline" : (m.hasPendingWrites ? "saving" : "synced");
+        fn((snap.data() || {}).ticks || {}, { state });
+      }, () => fn(null, { state: "error" }));
+    },
+    set(item, on, by) {
+      const path = new fs.FieldPath("ticks", item);
+      const value = on ? { by, at: Date.now() } : fs.deleteField();
+      fs.updateDoc(ref, path, value).catch(() =>
+        fs.setDoc(ref, { ticks: on ? { [item]: { by, at: Date.now() } } : {} }, { merge: true }));
+    },
+    clear() { fs.setDoc(ref, { ticks: {} }, { mergeFields: ["ticks"] }); },
+  };
+}
+
+// --- UI ---------------------------------------------------------------------
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text) n.textContent = text;   // list text is never treated as HTML
+  return n;
+}
+const timeOf = (ms) => new Date(ms).toLocaleTimeString("nb-NO", { hour: "2-digit", minute: "2-digit" });
+const SYNC_TEXT = { local: "Lagres på denne telefonen", synced: "🟢 Delt og oppdatert", saving: "🟡 Lagrer …",
+                    offline: "🟠 Uten nett – synkes når du er på nett igjen", error: "🔴 Kunne ikke synke" };
+
+function render(data, store) {
+  document.title = data.t;
+  $("title").textContent = data.t;
+  const d = new Date(data.d + "T12:00:00");
+  $("date").textContent = isNaN(d) ? "" : d.toLocaleDateString("nb-NO", { weekday: "long", day: "numeric", month: "long" });
+
+  const main = $("list");
+  main.textContent = "";
+  let me = safeGet("handleliste:navn") || "";
+
+  if (store.shared) {   // who is shopping? shown next to ticks on the other phone
+    const who = el("div", "who");
+    const input = el("input"); input.placeholder = "Ditt navn (vises når du krysser av)"; input.value = me;
+    const save = el("button", null, "Lagre");
+    save.addEventListener("click", () => { me = input.value.trim(); safeSet("handleliste:navn", me); who.remove(); });
+    who.append(input, save);
+    if (!me) main.appendChild(who);
+  }
+
+  const rows = new Map();       // itemKey -> { li, box, by }
+  let mainTotal = 0;
+  const addGroup = (container, category, items, maybe) => {
+    const h = el("h2", maybe ? "maybe" : null, category.replace(/^Resten · /, ""));
+    container.appendChild(h);
+    const ul = el("ul");
+    for (const [name, qty, last, now] of items) {
+      const key = (category + "|" + name).replace(/[.~*/\[\]`]/g, "_");
+      const li = el("li"); const label = el("label"); const box = el("input"); box.type = "checkbox";
+      const txt = el("div", "txt"); const title = el("div", "name", name);
+      if (qty) { title.append(" "); title.appendChild(el("span", "qty", "· " + qty)); }
+      txt.appendChild(title);
+      if (last) txt.appendChild(el("div", "sub", last));
+      if (now) txt.appendChild(el("div", "sub now", now));
+      const by = el("div", "by"); txt.appendChild(by);
+      box.addEventListener("change", () => store.set(key, box.checked, me || "?"));
+      label.append(box, txt); li.appendChild(label); ul.appendChild(li);
+      rows.set(key, { li, box, by, rest: category.startsWith("Resten · ") });
+    }
+    container.appendChild(ul);
+  };
+
+  const restGroups = data.c.filter(([c]) => c.startsWith("Resten · "));
+  for (const [category, items] of data.c) {
+    if (category.startsWith("Resten · ")) continue;
+    mainTotal += items.length;
+    addGroup(main, category, items, category.startsWith("Kanskje"));
+  }
+  let restCount = null;
+  if (restGroups.length) {
+    const det = el("details", "rest");
+    const n = restGroups.reduce((s, [, items]) => s + items.length, 0);
+    const sum = el("summary"); sum.textContent = `Resten av handlelista (${n})`;
+    restCount = el("span", "sub"); sum.append(" ", restCount);
+    det.appendChild(sum);
+    for (const [category, items] of restGroups) addGroup(det, category, items, false);
+    main.appendChild(det);
+  }
+
+  const tools = el("div", "tools");
+  const reset = el("button", null, "Fjern alle haker");
+  reset.addEventListener("click", () => store.clear());
+  tools.appendChild(reset);
+  main.appendChild(tools);
+
+  let first = true;
+  store.subscribe((ticks, { state }) => {
+    $("sync").textContent = SYNC_TEXT[state] || "";
+    if (!ticks) return;
+    let done = 0, restDone = 0;
+    for (const [key, r] of rows) {
+      const t = ticks[key];
+      const on = !!t;
+      if (!first && on !== r.box.checked && document.activeElement !== r.box) {
+        r.li.classList.remove("flash"); void r.li.offsetWidth; r.li.classList.add("flash");   // changed on the other phone
+      }
+      r.box.checked = on;
+      r.li.classList.toggle("done", on);
+      r.by.textContent = on && store.shared ? `✓ ${t.by || "?"} ${t.at ? timeOf(t.at) : ""}` : "";
+      if (on) { r.rest ? restDone++ : done++; }
+    }
+    if (restCount) restCount.textContent = restDone ? `· ${restDone} krysset av` : "";
+    $("count").textContent = `${done} av ${mainTotal}`;
+    $("progress").style.width = mainTotal ? (100 * done / mainTotal) + "%" : "0";
+    first = false;
+  });
+}
+
+(async () => {
+  const hash = location.hash.slice(1);
+  if (!hash) { $("list").innerHTML = '<p class="empty">Åpne listen fra lenken i e-posten.</p>'; return; }
+  let data;
+  try { data = await decode(hash); }
+  catch (e) { $("list").innerHTML = '<p class="empty">Kunne ikke lese listen. Åpne lenken fra e-posten på nytt.</p>'; return; }
+  const listId = await listIdFor(hash);
+  let store = localStore(listId);
+  if (FIREBASE_CONFIG) {
+    try { store = await firebaseStore(listId, data.t); }
+    catch (e) { console.warn("Firebase unavailable, using this phone only", e); }
+  }
+  render(data, store);
+})();
+</script>
+</body>
+</html>
