@@ -53,6 +53,32 @@
   button { font:inherit; font-size:15px; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink); }
   .tools button { flex:1; padding:12px; }
   .empty { padding:40px 16px; text-align:center; color:var(--muted); }
+  /* swipe left -> «Har på lager» */
+  li { position:relative; overflow:hidden; }
+  .act { position:absolute; inset:0; display:flex; justify-content:flex-end; align-items:center; padding-right:18px;
+         background:#0b6e8a; color:#fff; font-weight:600; font-size:15px; }
+  .row { position:relative; background:#fff; touch-action:pan-y; transition:transform .18s; }
+  .row.dragging { transition:none; }
+  .stockbtn { position:absolute; right:6px; top:8px; border:0; background:none; font-size:18px; padding:6px; opacity:.55; }
+  label { padding-right:44px; }
+  .lag { font-size:12px; margin-top:3px; color:#0b6e8a; }
+  .lag.tom { color:#b42318; }
+  .stepper { position:relative; z-index:1; display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px 14px; background:#eef7fa; }
+  .stepper b { min-width:2ch; text-align:center; font-size:18px; }
+  .stepper .lbl { flex:1 1 100%; font-size:14px; color:#0b6e8a; font-weight:600; }
+  .stepper button { padding:8px 14px; }
+  .stepper .ok { background:#0b6e8a; color:#fff; border-color:#0b6e8a; }
+  .tabs { display:flex; gap:8px; margin-top:10px; }
+  .tabs button { flex:1; padding:8px; font-size:14px; background:rgba(255,255,255,.12); color:#fff; border-color:rgba(255,255,255,.3); }
+  .tabs button.on { background:#fff; color:var(--ink); }
+  .summary { background:#fff; border-radius:12px; padding:14px; margin-top:10px; font-size:15px; line-height:1.5; }
+  .summary b { color:#0b6e8a; }
+  .lrow { display:flex; align-items:center; gap:8px; padding:10px 12px; }
+  .lrow .name { flex:1; min-width:0; font-size:16px; }
+  .lrow b { min-width:2.5ch; text-align:center; }
+  .lrow button { padding:6px 11px; }
+  .lrow .tomb { color:#b42318; }
+  .hint { font-size:12px; color:var(--muted); margin:8px 6px 0; }
 </style>
 </head>
 <body>
@@ -61,8 +87,10 @@
   <div class="meta"><span id="date"></span><span id="count"></span></div>
   <div class="meta"><span class="sync" id="sync"></span></div>
   <div class="bar"><i id="progress"></i></div>
+  <div class="tabs"><button id="tabList" class="on">🛒 Handleliste</button><button id="tabLager">📦 Lager</button></div>
 </header>
 <main id="list"><p class="empty">Laster listen …</p></main>
+<main id="lager" hidden></main>
 
 <script type="module">
 // ---------------------------------------------------------------------------
@@ -149,6 +177,38 @@ async function firebaseStore(listId, title) {
   };
 }
 
+// --- «Lager»: what you have at home, shared by the household -----------------
+// items = { stockKey: { n: name, c: category, q: amount, e: empty?, t: ms, b: by } }
+function localLager(lagerId) {
+  const key = "handleliste:lager:" + lagerId;
+  let items = {};
+  try { items = JSON.parse(safeGet(key) || "{}"); } catch (e) { items = {}; }
+  let cbs = [];
+  const emit = () => cbs.forEach((fn) => fn(items));
+  return {
+    subscribe(fn) { cbs.push(fn); fn(items); },
+    put(sk, item) { items[sk] = item; safeSet(key, JSON.stringify(items)); emit(); },
+    remove(sk) { delete items[sk]; safeSet(key, JSON.stringify(items)); emit(); },
+  };
+}
+
+async function firebaseLager(lagerId) {
+  const V = "13.5.1";
+  const { initializeApp, getApps } = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`);
+  const fs = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`);
+  const app = getApps()[0] || initializeApp(FIREBASE_CONFIG);
+  const db = fs.getFirestore(app);
+  const ref = fs.doc(db, "lager", lagerId);
+  return {
+    subscribe(fn) { fs.onSnapshot(ref, (snap) => fn((snap.data() || {}).items || {}), () => fn(null)); },
+    put(sk, item) {
+      fs.updateDoc(ref, new fs.FieldPath("items", sk), item).catch(() =>
+        fs.setDoc(ref, { items: { [sk]: item }, created: fs.serverTimestamp() }, { merge: true }));
+    },
+    remove(sk) { fs.updateDoc(ref, new fs.FieldPath("items", sk), fs.deleteField()).catch(() => {}); },
+  };
+}
+
 // --- UI ---------------------------------------------------------------------
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -160,7 +220,7 @@ const timeOf = (ms) => new Date(ms).toLocaleTimeString("nb-NO", { hour: "2-digit
 const SYNC_TEXT = { local: "Lagres på denne telefonen", synced: "🟢 Delt og oppdatert", saving: "🟡 Lagrer …",
                     offline: "🟠 Uten nett – synkes når du er på nett igjen", error: "🔴 Kunne ikke synke" };
 
-function render(data, store) {
+function render(data, store, lager) {
   document.title = data.t;
   $("title").textContent = data.t;
   const d = new Date(data.d + "T12:00:00");
@@ -179,13 +239,60 @@ function render(data, store) {
     if (!me) main.appendChild(who);
   }
 
-  const rows = new Map();       // itemKey -> { li, box, by }
+  const rows = new Map();       // itemKey -> { li, box, by, lag, sk }
+  let stock = {};               // latest «Lager» snapshot
   let mainTotal = 0;
+  const plainCat = (c) => c.replace(/^(Resten|Kanskje|Middag|TT-lager|Trippel-Trumf) · /, "");
+
+  // «Har på lager»: a small counter under the row
+  const openStepper = (li, sk, name, cat) => {
+    li.querySelector(".stepper")?.remove();
+    const cur = stock[sk] && !stock[sk].e ? stock[sk].q || 0 : 0;
+    let n = Math.max(1, cur);
+    const box = el("div", "stepper");
+    const lbl = el("div", "lbl", "📦 Har på lager – hvor mange?");
+    const minus = el("button", null, "−"), plus = el("button", null, "+"), val = el("b", null, String(n));
+    const ok = el("button", "ok", "Lagre"), cancel = el("button", null, "Avbryt");
+    minus.onclick = () => { n = Math.max(0, n - 1); val.textContent = n; };
+    plus.onclick = () => { n += 1; val.textContent = n; };
+    ok.onclick = () => {
+      if (n > 0) lager.put(sk, { n: name, c: cat, q: n, e: false, t: Date.now(), b: me || "?" });
+      else if (stock[sk]) lager.put(sk, { ...stock[sk], q: 0, t: Date.now(), b: me || "?" });
+      box.remove();
+    };
+    cancel.onclick = () => box.remove();
+    box.append(lbl, minus, val, plus, ok, cancel);
+    li.appendChild(box);
+  };
+
+  // Swipe a row to the left to open the counter
+  const swipeable = (li, row, open) => {
+    let x0 = 0, y0 = 0, dx = 0, active = false, moved = false;
+    row.addEventListener("pointerdown", (ev) => { x0 = ev.clientX; y0 = ev.clientY; dx = 0; active = true; moved = false; });
+    row.addEventListener("pointermove", (ev) => {
+      if (!active) return;
+      const mx = ev.clientX - x0, my = ev.clientY - y0;
+      if (!moved && Math.abs(mx) > 10 && Math.abs(mx) > Math.abs(my)) { moved = true; row.classList.add("dragging"); }
+      if (moved) { dx = Math.min(0, Math.max(-130, mx)); row.style.transform = `translateX(${dx}px)`; }
+    });
+    const end = () => {
+      if (!active) return;
+      active = false; row.classList.remove("dragging"); row.style.transform = "";
+      if (moved && dx < -70) open();
+    };
+    row.addEventListener("pointerup", end);
+    row.addEventListener("pointercancel", end);
+    row.addEventListener("pointerleave", end);
+    row.addEventListener("click", (ev) => { if (moved) { ev.preventDefault(); ev.stopPropagation(); moved = false; } }, true);
+  };
+
   const addGroup = (container, category, items, maybe) => {
     const h = el("h2", maybe ? "maybe" : null, category.replace(/^Resten · /, ""));
     container.appendChild(h);
     const ul = el("ul");
-    for (const [name, qty, last, now] of items) {
+    for (const it of items) {
+      // main items: [name, qty, last, now, stockKey, amount, storageItem]; rest: [name, stockKey]
+      const [name, qty, last, now, sk, sq, st] = it.length === 2 ? [it[0], "", "", "", it[1], 1, 0] : it;
       const key = (category + "|" + name).replace(/[.~*/\[\]`]/g, "_");
       const li = el("li"); const label = el("label"); const box = el("input"); box.type = "checkbox";
       const txt = el("div", "txt"); const title = el("div", "name", name);
@@ -193,10 +300,31 @@ function render(data, store) {
       txt.appendChild(title);
       if (last) txt.appendChild(el("div", "sub", last));
       if (now) txt.appendChild(el("div", "sub now", now));
+      const lag = el("div", "lag"); txt.appendChild(lag);
       const by = el("div", "by"); txt.appendChild(by);
-      box.addEventListener("change", () => store.set(key, box.checked, me || "?"));
-      label.append(box, txt); li.appendChild(label); ul.appendChild(li);
-      rows.set(key, { li, box, by, rest: category.startsWith("Resten · ") });
+      box.addEventListener("change", () => {
+        store.set(key, box.checked, me || "?");
+        // Bought: storage items (TT-lager, or already in «Lager») count up; un-ticking counts down
+        if (sk && lager && (st || stock[sk])) {
+          const cur = stock[sk] || { n: name, c: plainCat(category), q: 0 };
+          const q = Math.max(0, (cur.e ? 0 : cur.q || 0) + (box.checked ? (sq || 1) : -(sq || 1)));
+          lager.put(sk, { n: cur.n || name, c: cur.c || plainCat(category), q, e: false, t: Date.now(), b: me || "?" });
+        }
+      });
+      label.append(box, txt);
+      const act = el("div", "act", "📦 På lager");
+      const row = el("div", "row");
+      row.appendChild(label);
+      li.append(act, row); ul.appendChild(li);
+      if (sk && lager) {
+        const open = () => openStepper(li, sk, name, plainCat(category));
+        const btn = el("button", "stockbtn", "📦"); btn.title = "Har på lager"; btn.onclick = (ev) => { ev.preventDefault(); open(); };
+        row.appendChild(btn);
+        swipeable(li, row, open);
+      } else {
+        act.remove();
+      }
+      rows.set(key, { li, box, by, lag, sk, rest: category.startsWith("Resten · ") });
     }
     container.appendChild(ul);
   };
@@ -223,6 +351,74 @@ function render(data, store) {
   reset.addEventListener("click", () => store.clear());
   tools.appendChild(reset);
   main.appendChild(tools);
+
+  // --- the «Lager» tab
+  const lagerMain = $("lager");
+  const showTab = (which) => {
+    $("list").hidden = which !== "list"; lagerMain.hidden = which !== "lager";
+    $("tabList").classList.toggle("on", which === "list"); $("tabLager").classList.toggle("on", which === "lager");
+    window.scrollTo(0, 0);
+  };
+  $("tabList").onclick = () => showTab("list");
+  $("tabLager").onclick = () => showTab("lager");
+  if (!lager) $("tabLager").hidden = true;
+
+  const drawLager = () => {
+    lagerMain.textContent = "";
+    const entries = Object.entries(stock);
+    const have = entries.filter(([, v]) => !v.e && (v.q || 0) > 0);
+    const empty = entries.filter(([, v]) => v.e);
+    const units = have.reduce((s, [, v]) => s + (v.q || 0), 0);
+    const sum = el("div", "summary");
+    sum.innerHTML = "";
+    sum.append("📦 ", el("b", null, `${have.length} ${have.length === 1 ? "vare" : "varer"}`), ` på lager (${units} stk)`);
+    if (empty.length) { sum.append(" · ", el("b", null, `${empty.length} tomme`), " – kommer på neste liste"); }
+    lagerMain.appendChild(sum);
+    lagerMain.appendChild(el("p", "hint", "Sveip en vare til venstre på handlelista (eller trykk 📦) for å legge den her. " +
+      "«Tom» setter den på neste liste."));
+    const put = (sk, v, patch) => lager.put(sk, { ...v, ...patch, t: Date.now(), b: me || "?" });
+    const group = (title, list, isEmpty) => {
+      if (!list.length) return;
+      lagerMain.appendChild(el("h2", isEmpty ? "maybe" : null, title));
+      const ul = el("ul");
+      for (const [sk, v] of list.sort((a, b) => (a[1].n || "").localeCompare(b[1].n || "", "nb"))) {
+        const li = el("li"); const r = el("div", "lrow");
+        r.appendChild(el("div", "name", v.n || "?"));
+        if (isEmpty) {
+          const undo = el("button", null, "Har igjen");
+          undo.onclick = () => put(sk, v, { e: false, q: 1 });
+          r.append(el("span", "lag tom", "tom"), undo);
+        } else {
+          const minus = el("button", null, "−"), plus = el("button", null, "+"), tom = el("button", "tomb", "Tom");
+          minus.onclick = () => (v.q || 0) <= 1 ? put(sk, v, { q: 0, e: true }) : put(sk, v, { q: v.q - 1 });
+          plus.onclick = () => put(sk, v, { q: (v.q || 0) + 1 });
+          tom.onclick = () => put(sk, v, { q: 0, e: true });
+          r.append(minus, el("b", null, String(v.q || 0)), plus, tom);
+        }
+        li.appendChild(r); ul.appendChild(li);
+      }
+      lagerMain.appendChild(ul);
+    };
+    group("Tomt – kommer på neste liste", empty, true);
+    const byCat = {};
+    for (const e of have) (byCat[e[1].c || "Annet"] ||= []).push(e);
+    for (const c of Object.keys(byCat).sort((a, b) => a.localeCompare(b, "nb"))) group(c, byCat[c], false);
+    if (!have.length && !empty.length) lagerMain.appendChild(el("p", "empty", "Lageret er tomt ennå."));
+  };
+
+  if (lager) lager.subscribe((items) => {
+    if (!items) return;
+    stock = items;
+    let n = 0;
+    for (const v of Object.values(stock)) if (!v.e && (v.q || 0) > 0) n++;
+    $("tabLager").textContent = `📦 Lager (${n})`;
+    for (const r of rows.values()) {
+      const v = r.sk && stock[r.sk];
+      r.lag.className = "lag" + (v && v.e ? " tom" : "");
+      r.lag.textContent = !v ? "" : v.e ? "⚠️ Tom – kommer på neste liste" : (v.q > 0 ? `📦 ${v.q} på lager` : "");
+    }
+    drawLager();
+  });
 
   let first = true;
   store.subscribe((ticks, { state }) => {
@@ -255,11 +451,15 @@ function render(data, store) {
   catch (e) { $("list").innerHTML = '<p class="empty">Kunne ikke lese listen. Åpne lenken fra e-posten på nytt.</p>'; return; }
   const listId = await listIdFor(hash);
   let store = localStore(listId);
+  let lager = data.l ? localLager(data.l) : null;
   if (FIREBASE_CONFIG) {
-    try { store = await firebaseStore(listId, data.t); }
+    try {
+      store = await firebaseStore(listId, data.t);
+      if (data.l) lager = await firebaseLager(data.l);
+    }
     catch (e) { console.warn("Firebase unavailable, using this phone only", e); }
   }
-  render(data, store);
+  render(data, store, lager);
 })();
 </script>
 </body>
